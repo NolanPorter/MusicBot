@@ -49,22 +49,39 @@ describe('parseYouTubeUrl', () => {
     expect(parseYouTubeUrl(`music.youtube.com/watch?v=${VIDEO_ID}`)).toMatchObject({ videoId: VIDEO_ID })
   })
 
-  it('treats any link with a playlist parameter as a playlist', () => {
+  it('plays the video when a watch link also carries a playlist parameter', () => {
+    expect(
+      parseYouTubeUrl(`https://www.youtube.com/watch?v=${VIDEO_ID}&list=PL1234567890abcdef&index=3`),
+    ).toEqual({
+      kind: 'youtube_video',
+      url: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+      videoId: VIDEO_ID,
+    })
+    expect(parseYouTubeUrl(`https://music.youtube.com/watch?v=${VIDEO_ID}&list=OLAK5uy_abcdefghij`)).toEqual({
+      kind: 'youtube_video',
+      url: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+      videoId: VIDEO_ID,
+    })
+    expect(parseYouTubeUrl(`https://www.youtube.com/watch?v=${VIDEO_ID}&list=RDAMVM${VIDEO_ID}`)).toMatchObject({
+      kind: 'youtube_video',
+      videoId: VIDEO_ID,
+    })
+  })
+
+  it('still parses explicit playlist links', () => {
     expect(parseYouTubeUrl(`https://www.youtube.com/playlist?list=PL1234567890abcdef`)).toEqual({
       kind: 'youtube_playlist',
       url: 'https://www.youtube.com/playlist?list=PL1234567890abcdef',
       playlistId: 'PL1234567890abcdef',
     })
-    expect(
-      parseYouTubeUrl(`https://www.youtube.com/watch?v=${VIDEO_ID}&list=PL1234567890abcdef&index=3`),
-    ).toEqual({
-      kind: 'youtube_playlist',
-      url: 'https://www.youtube.com/playlist?list=PL1234567890abcdef',
-      playlistId: 'PL1234567890abcdef',
-    })
-    expect(parseYouTubeUrl(`https://music.youtube.com/watch?v=${VIDEO_ID}&list=OLAK5uy_abcdefghij`)).toMatchObject({
+    expect(parseYouTubeUrl(`https://music.youtube.com/playlist?list=OLAK5uy_abcdefghij`)).toMatchObject({
       kind: 'youtube_playlist',
       playlistId: 'OLAK5uy_abcdefghij',
+    })
+    // A watch URL without a usable video id still falls back to its playlist id.
+    expect(parseYouTubeUrl('https://www.youtube.com/watch?list=PL1234567890abcdef')).toMatchObject({
+      kind: 'youtube_playlist',
+      playlistId: 'PL1234567890abcdef',
     })
   })
 

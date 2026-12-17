@@ -260,7 +260,7 @@ describe('TrackResolver.resolve for YouTube playlists', () => {
       getPlaylist: async () => ({ title: 'Short List', entries: [ytInfo(1), ytInfo(2)] }),
     })
     const result = await new TrackResolver(deps).resolve(
-      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abcdef',
+      'https://www.youtube.com/playlist?list=PL1234567890abcdef',
       requester,
       { limit: 2 },
     )
@@ -268,6 +268,18 @@ describe('TrackResolver.resolve for YouTube playlists', () => {
     expect(result.note).toBeUndefined()
     expect(result.totalFound).toBe(2)
     expect(result.tracks).toHaveLength(2)
+  })
+
+  it('plays the video when a watch link carries a mix/playlist parameter', async () => {
+    const { deps, calls } = setup()
+    const result = await new TrackResolver(deps).resolve(
+      'https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ',
+      requester,
+    )
+    expect(calls.playlist).toEqual([])
+    expect(calls.video).toEqual(['https://www.youtube.com/watch?v=dQw4w9WgXcQ'])
+    expect(result.kind).toBe('video')
+    expect(result.tracks).toHaveLength(1)
   })
 
   it('rejects empty playlists with an explanation', async () => {

@@ -24,13 +24,13 @@ Built with TypeScript, [discord.js](https://discord.js.org/) v14, [@discordjs/vo
 - Volume control (0–100) applied to the current and all later tracks
 - Clean shutdown on `Ctrl+C` / `SIGTERM`
 - Friendly, escaped error messages for common failures (missing tools, region locks, age-restricted videos, Spotify access errors, etc.)
-- Fully unit-tested core (288 tests) with fake yt-dlp, Spotify, voice, and audio-player dependencies
+- Fully unit-tested core (298 tests) with fake yt-dlp, Spotify, voice, and audio-player dependencies
 
 ---
 
 ## Requirements
 
-- **Node.js 22 or newer** (developed and tested on Node 24)
+- **Node.js 22 or newer** (developed and tested on Node 24). yt-dlp also uses this Node runtime to solve YouTube's JavaScript player challenges. yt-dlp calls also exclude YouTube's `tv_samsung` client, which often returns HTTP 403 errors or lacks audio formats.
 - **npm** (comes with Node.js)
 - A **Discord bot application** with a token
 - Optional: a **Spotify** app (Client ID + Secret, and a refresh token for playlist contents)
@@ -83,7 +83,7 @@ npm start
 
    The bot does not need Administrator or any privileged permission.
 6. Optional: set `DISCORD_GUILD_ID` to your server ID to register slash commands to that server only. Guild commands appear immediately; global commands (when `DISCORD_GUILD_ID` is blank) can take up to an hour to appear. To copy a server ID, enable **Discord Settings → Advanced → Developer Mode**, then right-click the server → **Copy Server ID**.
-7. Run `npm run deploy`. Re-run it whenever command definitions change.
+7. Run `npm run deploy`. Re-run it whenever command definitions change. When `DISCORD_GUILD_ID` is set, the deploy script registers commands in that server **and clears the global command set**, because Discord shows global and guild commands together (which would make every command appear twice). Commands then only exist in the configured server; leave `DISCORD_GUILD_ID` blank if you want global commands everywhere.
 
 ### Voice channel rules
 
@@ -196,6 +196,7 @@ All commands are server-only slash commands. Replies disable mention parsing.
 ### Behavior details
 
 - **Queue positions** count only upcoming tracks, starting at 1. The currently playing track is not in the numbered list.
+- **YouTube watch links always play the video.** If the link also contains a playlist/mix parameter (for example `watch?v=...&list=RD...` from a copied song or YouTube Music), only that video is queued. To queue a whole playlist, use an explicit `youtube.com/playlist?list=...` link.
 - **Queue limit:** `MAX_QUEUE_SIZE` (default 100) limits upcoming tracks; the current track is not counted. If a playlist or album would overflow the queue, the tracks that fit are added and the reply reports how many were not added.
 - **`/play` input limits:** playlist/album requests take at most `MAX_PLAYLIST_ITEMS` tracks (default 50). Live streams, upcoming premieres, and Spotify local files/podcast episodes are not queued. YouTube playlist items that turn out to be live are skipped; if none are playable, you get an error.
 - **Looping:**
@@ -240,7 +241,7 @@ Copy `.env.example` to `.env` and adjust values. Environment variables already s
 | `npm run dev` | Run the bot with `tsx watch` (restarts on source changes). |
 | `npm run build` | Compile TypeScript to `dist/`. |
 | `npm start` | Run the compiled bot (`node dist/index.js`). |
-| `npm run deploy` | Register slash commands with Discord (`DISCORD_GUILD_ID` for guild commands, otherwise global). |
+| `npm run deploy` | Register slash commands with Discord (`DISCORD_GUILD_ID` for guild commands and clears global commands; otherwise registers global commands). |
 | `npm run doctor` | Check Node version, Discord credentials, yt-dlp, optional cookies file, FFmpeg (including libopus), and Spotify reachability. |
 | `npm run setup:tools` | Download the latest `yt-dlp` for your platform into `.tools/` (Windows x64, macOS, Linux x64/arm64/armv7). Use `npm run setup:tools -- --force` to replace an existing copy. |
 | `npm run spotify:auth` | Run the browser authorization flow and print a `SPOTIFY_REFRESH_TOKEN`. |
@@ -290,11 +291,11 @@ tests/                     Vitest unit tests with fakes for yt-dlp, Spotify, voi
 2. **YouTube links** are parsed into canonical URLs and resolved with `yt-dlp --dump-single-json` (videos) or `--flat-playlist` (playlists up to the limit).
 3. **Spotify links** are resolved via the Spotify Web API (or oEmbed fallback) and each track is matched to a YouTube result via `ytsearch1:`.
 4. `MusicManager` serializes `/play` per guild, joins the voice channel if needed, adds tracks to the queue, and starts playback when idle.
-5. `GuildSession` spawns `yt-dlp -f bestaudio/best --no-playlist -o - <url>` and passes its stdout to `createAudioResource(..., { inputType: StreamType.Arbitrary, inlineVolume: true })`. `@discordjs/voice` / `prism-media` transcodes that stream with the bundled FFmpeg to Opus and sends it to Discord.
+5. `GuildSession` spawns `yt-dlp -f bestaudio/best --no-playlist --js-runtimes node:<node path> --extractor-args "youtube:player_client=default,-tv_samsung" -o - <url>` and passes its stdout to `createAudioResource(..., { inputType: StreamType.Arbitrary, inlineVolume: true })`. `@discordjs/voice` / `prism-media` transcodes that stream with the bundled FFmpeg to Opus and sends it to Discord. Giving yt-dlp the Node runtime lets it solve YouTube's JavaScript player challenges, and skipping the `tv_samsung` client avoids its frequent HTTP 403 responses and stalled fallbacks.
 6. Advancing runs from the `AudioPlayer`'s transition back to `Idle`:
    - natural end → `advance('ended')`
    - `/skip` → `advance('skipped')`
-   - player/stream error or stream-open failure → an error notice, then `advance('error')`
+   - player/stream error or stream-open failure → an error notice, then `advance('error')`. A yt-dlp failure while streaming is forwarded to the resource's output stream, so it is reported as a playback error instead of looking like a finished track.
 7. All Discord I/O (voice connector, streamer, notifier, resolver, player, timers) is injectable, which is why the playback logic can be tested without a live Discord connection, FFmpeg, or network.
 
 ### Error presentation
@@ -313,10 +314,14 @@ Run `npm run doctor` first. It checks every prerequisite and prints a hint for e
 | Symptom | Fix |
 | --- | --- |
 | Slash commands don't appear | Invite the bot with the `applications.commands` scope, then run `npm run deploy`. With `DISCORD_GUILD_ID` set, commands appear instantly in that server; global commands can take up to an hour. |
+| Every command appears twice | Commands are registered both globally and in your server. Run `npm run deploy` with the current version: when `DISCORD_GUILD_ID` is set it registers guild commands and clears the global set. Restart/refresh Discord if the menu still shows cached entries. |
 | `yt-dlp was not found` | Run `npm run setup:tools`, or set `YTDLP_PATH` to an existing executable. |
 | `YouTube wants to verify this request isn't a bot` | Wait and retry, update yt-dlp (`npm run setup:tools -- --force`), or set `YTDLP_COOKIES_FILE` to a `cookies.txt` exported from a signed-in browser. |
+| `Couldn't play "…"` and the queue moves on | That track's stream failed; the error embed shows why. If it mentions `HTTP Error 403` or `unable to download video data`, update yt-dlp (`npm run setup:tools -- --force`), retry in a moment, or set `YTDLP_COOKIES_FILE`. Other queued tracks keep playing. |
+| Track appears to end immediately with no error | Fixed in the current version: yt-dlp stream failures are now surfaced instead of being treated as the track ending. Make sure you restarted the bot with the latest code. |
 | `That video is age-restricted` / private / members-only | Use cookies with an account that can view it, or choose another video. |
 | `That video is region-locked` | The video is not available from the machine's region. Try another video. |
+| `YouTube won't open that playlist` / `This playlist type is unviewable` | Auto-generated mixes, Watch Later, and some system playlists can't be opened as playlists. Paste the individual video link instead, or use a normal `youtube.com/playlist?list=...` link. |
 | `FFmpeg was not found` or no audio | Re-run `npm install` so `ffmpeg-static` downloads its binary, then check `npm run doctor`. |
 | Bot joins but there is no sound | Check `LOG_LEVEL=debug`; make sure the bot has Speak permission and isn't server-muted; verify FFmpeg has libopus (doctor reports this). |
 | `I need the Connect and Speak permissions` | Grant Connect and Speak to the bot's role in that voice channel. |
@@ -353,9 +358,10 @@ With credentials configured, `npm run deploy` verifies the Discord token and app
 Known limitations:
 
 - No automated end-to-end Discord voice test is included; a real `DISCORD_TOKEN`, a voice channel, and network access are required for that.
-- Matching Spotify tracks to YouTube is heuristic (first search result) and can miss unavailable or region-locked videos.
+- Matching Spotify tracks to YouTube is heuristic (first search result); a match can be unavailable, region-locked, or fail to stream. When that happens the bot reports the failure and continues with the next queued track.
 - Spotify artist links, podcasts, and episodes are intentionally unsupported.
 - YouTube live streams and premieres are not played.
+- YouTube auto-generated mix/radio playlists (`list=RD...`), Watch Later, and other system playlists cannot be opened as playlists; paste the video or an explicit playlist link instead.
 - Queues are in-memory and are lost on restart.
 
 ---

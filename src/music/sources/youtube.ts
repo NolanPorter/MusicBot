@@ -112,6 +112,11 @@ function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;]*m/g, '')
 }
 
+/** True once yt-dlp has printed a complete `ERROR:` line to stderr (it prints this just before exiting). */
+export function stderrReportsError(rawStderr: string): boolean {
+  return /(?:^|\n)ERROR:[^\n]*\n/i.test(stripAnsi(rawStderr))
+}
+
 /** Maps yt-dlp stderr to a short, user-presentable explanation. */
 export function youtubeErrorFromStderr(rawStderr: string): UserError {
   const stderr = stripAnsi(rawStderr)
@@ -139,6 +144,9 @@ export function youtubeErrorFromStderr(rawStderr: string): UserError {
     friendly = 'That YouTube video is unavailable.'
   } else if (/unsupported url/i.test(cleaned)) {
     friendly = 'That link isn’t supported by yt-dlp.'
+  } else if (/playlist type is unviewable|unviewable playlist/i.test(cleaned)) {
+    friendly =
+      'YouTube won’t open that playlist. Auto-generated mixes, Watch Later, and some system playlists can only be viewed on YouTube — paste the individual video link instead.'
   } else if (/no video formats found|requested format is not available/i.test(cleaned)) {
     friendly = 'YouTube didn’t offer a playable audio format for that video.'
   } else if (cleaned) {
@@ -301,6 +309,24 @@ export class YtDlp {
     return this.cookiesFile ? ['--cookies', this.cookiesFile] : []
   }
 
+  /**
+   * Lets yt-dlp solve YouTube's JavaScript player challenges with the Node.js runtime that is
+   * already running the bot. Without a JS runtime, yt-dlp falls back to clients/formats whose
+   * media URLs are frequently rejected with HTTP 403, which breaks streaming mid-request.
+   */
+  private runtimeArgs(): string[] {
+    return ['--js-runtimes', `node:${process.execPath}`]
+  }
+
+  /**
+   * Excludes the `tv_samsung` player client that yt-dlp may try first. It frequently lacks
+   * audio formats or answers media requests with HTTP 403, so each request stalls while yt-dlp
+   * falls back to other clients. Everything else in the default client pool stays enabled.
+   */
+  private clientArgs(): string[] {
+    return ['--extractor-args', 'youtube:player_client=default,-tv_samsung']
+  }
+
   private async runJson(args: string[], signal?: AbortSignal): Promise<unknown> {
     try {
       const result = await this.exec(this.binaryPath, args, {
@@ -324,7 +350,7 @@ export class YtDlp {
 
   async getVideo(url: string, signal?: AbortSignal): Promise<YtVideoInfo> {
     const raw = await this.runJson(
-      ['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', ...this.cookieArgs(), url],
+      ['--dump-single-json', '--no-playlist', '--skip-download', '--no-warnings', ...this.runtimeArgs(), ...this.clientArgs(), ...this.cookieArgs(), url],
       signal,
     )
     const info = parseVideoInfo(raw)
@@ -340,6 +366,8 @@ export class YtDlp {
         '--flat-playlist',
         '--skip-download',
         '--no-warnings',
+        ...this.runtimeArgs(),
+        ...this.clientArgs(),
         '--playlist-end',
         String(safeLimit),
         ...this.cookieArgs(),
@@ -360,6 +388,8 @@ export class YtDlp {
         '--flat-playlist',
         '--skip-download',
         '--no-warnings',
+        ...this.runtimeArgs(),
+        ...this.clientArgs(),
         ...this.cookieArgs(),
         `ytsearch${safeLimit}:${trimmed}`,
       ],
@@ -376,6 +406,8 @@ export class YtDlp {
       '--no-progress',
       '-f',
       'bestaudio/best',
+      ...this.runtimeArgs(),
+      ...this.clientArgs(),
       ...this.cookieArgs(),
       '-o',
       '-',

@@ -5,6 +5,7 @@ import {
   parseSearchEntries,
   parseVideoInfo,
   resolveYtDlpBinary,
+  stderrReportsError,
   watchUrl,
   YtDlp,
   youtubeErrorFromStderr,
@@ -18,6 +19,9 @@ import { ToolError, UserError } from '../src/types.js'
 
 const originalCookies = process.env.YTDLP_COOKIES_FILE
 const originalPath = process.env.YTDLP_PATH
+/** yt-dlp's JS challenge solver is pointed at the Node binary running the tests. */
+const RUNTIME_ARGS = ['--js-runtimes', `node:${process.execPath}`]
+const CLIENT_ARGS = ['--extractor-args', 'youtube:player_client=default,-tv_samsung']
 
 beforeEach(() => {
   delete process.env.YTDLP_COOKIES_FILE
@@ -193,6 +197,7 @@ describe('youtubeErrorFromStderr', () => {
     ['ERROR: The uploader has not made this video available in your country', /region-locked/i],
     ['ERROR: Video unavailable', /unavailable/i],
     ['ERROR: Unsupported URL: https://example.com', /isn’t supported by yt-dlp/i],
+    ['ERROR: YouTube said: This playlist type is unviewable.', /won’t open that playlist/i],
     ['ERROR: No video formats found', /didn’t offer a playable audio format/i],
   ]
 
@@ -216,6 +221,15 @@ describe('youtubeErrorFromStderr', () => {
     expect(youtubeErrorFromStderr('').message).toBe('YouTube request failed.')
     expect(youtubeErrorFromStderr('   \n  ').message).toBe('YouTube request failed.')
   })
+
+  it('detects complete ERROR lines without firing on warnings or partial lines', () => {
+    expect(stderrReportsError('ERROR: [youtube] abc: Video unavailable\n')).toBe(true)
+    expect(stderrReportsError('WARNING: something\nERROR: [youtube] abc: Video unavailable\r\n')).toBe(true)
+    expect(stderrReportsError('\u001b[0;31mERROR:\u001b[0m [youtube] abc: Video unavailable\n')).toBe(true)
+    expect(stderrReportsError('WARNING: ERROR: not at line start\n')).toBe(false)
+    expect(stderrReportsError('ERROR: [youtube] abc: Video unavail')).toBe(false)
+    expect(stderrReportsError('')).toBe(false)
+  })
 })
 
 describe('YtDlp metadata commands', () => {
@@ -232,6 +246,8 @@ describe('YtDlp metadata commands', () => {
       '--no-playlist',
       '--skip-download',
       '--no-warnings',
+      ...RUNTIME_ARGS,
+      ...CLIENT_ARGS,
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     ])
     expect(calls[0]!.options).toMatchObject({ timeout: 60_000, encoding: 'utf8', windowsHide: true })
@@ -246,6 +262,8 @@ describe('YtDlp metadata commands', () => {
       '--no-playlist',
       '--skip-download',
       '--no-warnings',
+      ...RUNTIME_ARGS,
+      ...CLIENT_ARGS,
       '--cookies',
       'C:\\secret\\cookies.txt',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
@@ -279,6 +297,8 @@ describe('YtDlp metadata commands', () => {
       '--flat-playlist',
       '--skip-download',
       '--no-warnings',
+      ...RUNTIME_ARGS,
+      ...CLIENT_ARGS,
       '--playlist-end',
       '2',
       'https://www.youtube.com/playlist?list=PL1234567890abcdef',
@@ -299,6 +319,8 @@ describe('YtDlp metadata commands', () => {
       '--flat-playlist',
       '--skip-download',
       '--no-warnings',
+      ...RUNTIME_ARGS,
+      ...CLIENT_ARGS,
       'ytsearch1:never gonna give you up',
     ])
 
@@ -374,6 +396,8 @@ describe('YtDlp streaming helpers', () => {
       '--no-progress',
       '-f',
       'bestaudio/best',
+      ...RUNTIME_ARGS,
+      ...CLIENT_ARGS,
       '--cookies',
       '/fake/cookies.txt',
       '-o',
@@ -384,7 +408,10 @@ describe('YtDlp streaming helpers', () => {
 
   it('omits --cookies when no cookies file is configured', () => {
     const ytdlp = new YtDlp({ binaryPath: '/fake/yt-dlp', exec: fakeExec(() => jsonResult({})).exec })
-    expect(ytdlp.streamArgs('https://youtu.be/dQw4w9WgXcQ')).not.toContain('--cookies')
+    const args = ytdlp.streamArgs('https://youtu.be/dQw4w9WgXcQ')
+    expect(args).not.toContain('--cookies')
+    expect(args.join(' ')).toContain(`--js-runtimes node:${process.execPath}`)
+    expect(args.join(' ')).toContain('--extractor-args youtube:player_client=default,-tv_samsung')
   })
 
   it('spawns the binary with stdio piped for stdout and stderr', () => {

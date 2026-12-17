@@ -131,15 +131,17 @@ function checkDiscord(env: NodeJS.ProcessEnv): CheckResult {
 async function checkYtDlp(env: NodeJS.ProcessEnv): Promise<CheckResult> {
   const binary = resolveYtDlpBinary(env.YTDLP_PATH?.trim() || undefined, env)
   try {
-    const { stdout } = await runCommand(binary, ['--version'])
+    // The bot passes --js-runtimes so yt-dlp can solve YouTube's JS challenges; make sure this
+    // binary understands the flag (older yt-dlp releases reject it).
+    const { stdout } = await runCommand(binary, ['--js-runtimes', `node:${process.execPath}`, '--version'])
     const version = firstLine(stdout) || 'unknown version'
     return {
       status: 'ok',
       name: 'yt-dlp',
-      detail: `${version} at ${binary}`,
+      detail: `${version} at ${binary} (JavaScript challenges solved with Node ${process.version})`,
     }
   } catch (error) {
-    const err = error as NodeJS.ErrnoException & { killed?: boolean }
+    const err = error as NodeJS.ErrnoException & { killed?: boolean; stderr?: string }
     if (err.code === 'ENOENT') {
       return {
         status: 'fail',
@@ -154,6 +156,14 @@ async function checkYtDlp(env: NodeJS.ProcessEnv): Promise<CheckResult> {
         name: 'yt-dlp',
         detail: `Timed out while running ${binary} --version.`,
         hint: 'Check that the binary at YTDLP_PATH (or .tools/) is a working yt-dlp for this OS.',
+      }
+    }
+    if (/js-runtimes|no such option/i.test(err.stderr ?? '')) {
+      return {
+        status: 'fail',
+        name: 'yt-dlp',
+        detail: `${binary} is too old: it does not support --js-runtimes, which the bot needs for reliable YouTube audio.`,
+        hint: 'Run "npm run setup:tools -- --force" to download the current yt-dlp release.',
       }
     }
     return {

@@ -56,14 +56,9 @@ export function parseYouTubeUrl(input: string): YouTubeParsed | null {
   if (!YOUTUBE_HOSTS.has(host)) return null
   const segments = url.pathname.split('/').filter(Boolean)
   const list = url.searchParams.get('list')
-
-  // Any YouTube link that carries a playlist id is treated as a playlist.
-  if (list && PLAYLIST_ID.test(list)) {
-    const canonical = host === 'youtu.be' || !url.pathname.startsWith('/playlist')
-      ? `https://www.youtube.com/playlist?list=${list}`
-      : `https://www.youtube.com/playlist?list=${list}`
-    return { kind: 'youtube_playlist', url: canonical, playlistId: list }
-  }
+  const playlistId = list && PLAYLIST_ID.test(list) ? list : null
+  const playlist = (): YouTubeParsed | null =>
+    playlistId ? { kind: 'youtube_playlist', url: `https://www.youtube.com/playlist?list=${playlistId}`, playlistId } : null
 
   if (host === 'youtu.be' || host === 'www.youtu.be') {
     const id = segments[0]
@@ -73,12 +68,14 @@ export function parseYouTubeUrl(input: string): YouTubeParsed | null {
     return null
   }
 
+  // A watch link with a video id always plays that video. YouTube adds list=RD... (mixes/radio)
+  // to many copied song links, and those playlist URLs are unviewable to yt-dlp.
   if (url.pathname === '/watch' || url.pathname === '/watch/') {
     const id = url.searchParams.get('v')
     if (id && VIDEO_ID.test(id)) {
       return { kind: 'youtube_video', url: `https://www.youtube.com/watch?v=${id}`, videoId: id }
     }
-    return null
+    return playlist()
   }
 
   // /shorts/ID, /live/ID, /embed/ID, /v/ID
@@ -88,7 +85,8 @@ export function parseYouTubeUrl(input: string): YouTubeParsed | null {
     return { kind: 'youtube_video', url: `https://www.youtube.com/watch?v=${id}`, videoId: id }
   }
 
-  return null
+  // Explicit playlist links (and any other YouTube link that only carries a playlist id).
+  return playlist()
 }
 
 /** Parses open.spotify.com URLs, intl/embed variants, and spotify:type:id URIs. */

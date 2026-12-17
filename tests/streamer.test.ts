@@ -2,11 +2,24 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+interface MockPlayStream {
+  destroyed: boolean
+  destroy: ReturnType<typeof vi.fn<(error?: Error) => void>>
+}
+
 vi.mock('@discordjs/voice', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@discordjs/voice')>()
   return {
     ...actual,
-    createAudioResource: vi.fn((input: unknown, options: unknown) => ({ mocked: true, input, options })),
+    createAudioResource: vi.fn((input: unknown, options: unknown) => {
+      const playStream: MockPlayStream = {
+        destroyed: false,
+        destroy: vi.fn((_error?: Error) => {
+          playStream.destroyed = true
+        }),
+      }
+      return { mocked: true, input, options, playStream }
+    }),
   }
 })
 
@@ -24,6 +37,23 @@ class FakeChild extends EventEmitter implements StreamProcessLike {
     this.killed = true
     return true
   })
+}
+
+interface MockedResource {
+  mocked: true
+  input: unknown
+  options: unknown
+  playStream: MockPlayStream
+}
+
+function lastResource(): MockedResource {
+  const result = vi.mocked(createAudioResource).mock.results.at(-1)
+  if (!result || result.type !== 'return') throw new Error('createAudioResource was not called')
+  return result.value as unknown as MockedResource
+}
+
+function lastDestroyedError(resource: MockedResource): Error | undefined {
+  return resource.playStream.destroy.mock.calls.at(-1)?.[0]
 }
 
 function nextStreamError(stream: PassThrough): Promise<Error> {
@@ -81,88 +111,154 @@ describe('YtDlpStreamer.open', () => {
 })
 
 describe('YtDlpStreamer failure handling', () => {
-  it('destroys stdout with a friendly UserError when yt-dlp exits non-zero', async () => {
+  it('destroys the resource output with a friendly UserError when yt-dlp reports an error', () => {
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
-    const errorPromise = nextStreamError(child.stdout)
+    const resource = lastResource()
 
-    child.stderr!.emit('data', 'WARNING: [youtube] something\nERROR: [youtube] abc: Private video. Sign in if you have been granted access\n')
+    child.stderr!.emit(
+      'data',
+      'WARNING: [youtube] something\nERROR: [youtube] abc: Private video. Sign in if you have been granted access\n',
+    )
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    const error = lastDestroyedError(resource)
+    expect(error).toBeInstanceOf(UserError)
+    expect(error?.message).toMatch(/private/i)
+    expect(child.kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails as soon as a complete ERROR line arrives, before the process exits', () => {
+    const { child, streamer } = setup()
+    streamer.open(makeTrack(1))
+    const resource = lastResource()
+
+    child.stderr!.emit('data', 'ERROR: [youtube] abc: Video unavailable\n')
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(lastDestroyedError(resource)?.message).toMatch(/unavailable/i)
+
+    // The close event that follows must not report the failure a second time.
     child.emit('close', 1, null)
-
-    const error = await errorPromise
-    expect(error).toBeInstanceOf(UserError)
-    expect(error.message).toMatch(/private/i)
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(child.kill).toHaveBeenCalledTimes(1)
   })
 
-  it('maps generic non-zero exits without stderr to the fallback YouTube error', async () => {
+  it('treats a partial ERROR line and clean-looking end-of-stdout as a failure once yt-dlp exits non-zero', () => {
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
-    const errorPromise = nextStreamError(child.stdout)
-    child.emit('close', 2, null)
-    const error = await errorPromise
-    expect(error).toBeInstanceOf(UserError)
-    expect(error.message).toBe('YouTube request failed.')
+    const resource = lastResource()
+
+    child.stderr!.emit('data', 'ERROR: [youtube] abc: Video unavail')
+    expect(resource.playStream.destroy).not.toHaveBeenCalled()
+
+    child.emit('close', 1, null)
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(lastDestroyedError(resource)?.message).toBe('YouTube error: Video unavail')
   })
 
-  it('works when stderr is not piped', async () => {
+  it('maps generic non-zero exits without stderr to the fallback YouTube error', () => {
+    const { child, streamer } = setup()
+    streamer.open(makeTrack(1))
+    const resource = lastResource()
+
+    child.emit('close', 2, null)
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(lastDestroyedError(resource)?.message).toBe('YouTube request failed.')
+  })
+
+  it('works when stderr is not piped', () => {
     const { child, streamer } = setup()
     child.stderr = null
     streamer.open(makeTrack(1))
-    const errorPromise = nextStreamError(child.stdout)
+    const resource = lastResource()
+
     child.emit('close', 1, null)
-    await expect(errorPromise).resolves.toMatchObject({ message: 'YouTube request failed.' })
+    expect(lastDestroyedError(resource)?.message).toBe('YouTube request failed.')
   })
 
   it('does not treat a clean exit or signal termination as an error', async () => {
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
+    const resource = lastResource()
+
     child.emit('close', 0, null)
     child.emit('close', null, 'SIGTERM')
     await tick()
+
+    expect(resource.playStream.destroy).not.toHaveBeenCalled()
     expect(child.stdout.destroyed).toBe(false)
+    expect(child.kill).not.toHaveBeenCalled()
   })
 
-  it('ignores non-zero exits after the handle was stopped', async () => {
+  it('ignores non-zero exits and stderr errors after the handle was stopped', async () => {
     const { child, streamer } = setup()
     const handle = streamer.open(makeTrack(1))
+    const resource = lastResource()
+
     handle.stop()
+    child.stderr!.emit('data', 'ERROR: [youtube] abc: Video unavailable\n')
     child.emit('close', 1, null)
     await tick()
+
+    expect(resource.playStream.destroy).not.toHaveBeenCalled()
     expect(child.stdout.destroyed).toBe(false)
+    expect(child.kill).toHaveBeenCalledTimes(1)
   })
 
-  it('ignores exits after stdout already ended', async () => {
+  it('still reports a non-zero exit after stdout already ended', async () => {
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
-    const errors: Error[] = []
-    child.stdout.on('error', (error) => errors.push(error))
+    const resource = lastResource()
+
     child.stdout.resume()
     const ended = new Promise<void>((resolve) => child.stdout.once('end', () => resolve()))
     child.stdout.end()
     await ended
     child.emit('close', 1, null)
-    await tick()
-    expect(errors).toEqual([])
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(lastDestroyedError(resource)?.message).toBe('YouTube request failed.')
   })
 
-  it('reports a missing yt-dlp binary from a spawn error event', async () => {
+  it('falls back to destroying stdout when the resource exposes no playStream', async () => {
+    vi.mocked(createAudioResource).mockReturnValueOnce({ mocked: true, input: null, options: null } as never)
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
     const errorPromise = nextStreamError(child.stdout)
-    const spawnError = Object.assign(new Error('spawn /fake/yt-dlp ENOENT'), { code: 'ENOENT' })
-    child.emit('error', spawnError)
+
+    child.emit('close', 1, null)
     const error = await errorPromise
     expect(error).toBeInstanceOf(UserError)
-    expect(error.message).toContain('/fake/yt-dlp')
-    expect(error.message).toContain('npm run setup:tools')
+    expect(error.message).toBe('YouTube request failed.')
+    expect(child.kill).toHaveBeenCalledTimes(1)
   })
 
-  it('reports other spawn errors generically', async () => {
+  it('reports a missing yt-dlp binary from a spawn error event', () => {
     const { child, streamer } = setup()
     streamer.open(makeTrack(1))
-    const errorPromise = nextStreamError(child.stdout)
+    const resource = lastResource()
+
+    const spawnError = Object.assign(new Error('spawn /fake/yt-dlp ENOENT'), { code: 'ENOENT' })
+    child.emit('error', spawnError)
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    const error = lastDestroyedError(resource)
+    expect(error).toBeInstanceOf(UserError)
+    expect(error?.message).toContain('/fake/yt-dlp')
+    expect(error?.message).toContain('npm run setup:tools')
+  })
+
+  it('reports other spawn errors generically', () => {
+    const { child, streamer } = setup()
+    streamer.open(makeTrack(1))
+    const resource = lastResource()
+
     child.emit('error', new Error('EACCES'))
-    await expect(errorPromise).resolves.toMatchObject({ message: 'yt-dlp could not be started.' })
+
+    expect(resource.playStream.destroy).toHaveBeenCalledTimes(1)
+    expect(lastDestroyedError(resource)?.message).toBe('yt-dlp could not be started.')
   })
 })
 

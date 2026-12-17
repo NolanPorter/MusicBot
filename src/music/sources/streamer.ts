@@ -1,10 +1,16 @@
 import { createAudioResource, StreamType } from '@discordjs/voice'
 import { ToolError, UserError, type Track } from '../../types.js'
-import { youtubeErrorFromStderr, type StreamProcessLike, type YtDlp } from './youtube.js'
+import { stderrReportsError, youtubeErrorFromStderr, type StreamProcessLike, type YtDlp } from './youtube.js'
 
 /** The subset of @discordjs/voice's AudioResource needed by playback sessions. */
 export interface PlaybackResource {
   volume?: { setVolume(value: number): void } | null
+  /**
+   * Final playable output stream (the FFmpeg/Opus pipeline). Destroying it with an error is the
+   * only reliable way to surface a yt-dlp failure to the AudioPlayer: FFmpeg swallows errors on
+   * its stdin (yt-dlp's stdout) and simply exits, which otherwise looks like the track ending.
+   */
+  playStream?: { destroy(error?: Error): void; destroyed?: boolean } | null
 }
 
 export interface PlaybackHandle {
@@ -33,12 +39,6 @@ export class YtDlpStreamer implements TrackStreamer {
       throw this.streamStartError(error)
     }
 
-    let stderr = ''
-    process.stderr?.on('data', (chunk: Buffer | string) => {
-      stderr = (stderr + String(chunk)).slice(-4096)
-    })
-
-    let stopped = false
     let resource: PlaybackResource
     try {
       resource = createAudioResource(process.stdout, {
@@ -47,7 +47,6 @@ export class YtDlpStreamer implements TrackStreamer {
         metadata: track,
       })
     } catch (error) {
-      stopped = true
       try {
         process.kill()
       } catch {
@@ -56,11 +55,36 @@ export class YtDlpStreamer implements TrackStreamer {
       throw this.streamStartError(error)
     }
 
+    let stopped = false
+    let failureSent = false
+    let stderr = ''
     const stdout = process.stdout
+
     const fail = (message: string): void => {
-      if (stopped || stdout.destroyed || stdout.readableEnded) return
-      stdout.destroy(new UserError(message))
+      if (stopped || failureSent) return
+      failureSent = true
+      const error = new UserError(message)
+      const output = resource.playStream
+      // Prefer the resource's output stream so the AudioPlayer sees the error. Fall back to stdout
+      // only when the resource exposes no playStream (e.g. simplified fakes in tests).
+      if (output && typeof output.destroy === 'function' && !output.destroyed) {
+        output.destroy(error)
+      } else if (!stdout.destroyed && !stdout.readableEnded) {
+        stdout.destroy(error)
+      }
+      try {
+        process.kill()
+      } catch {
+        // Process already exited.
+      }
     }
+
+    process.stderr?.on('data', (chunk: Buffer | string) => {
+      stderr = (stderr + String(chunk)).slice(-4096)
+      // React as soon as yt-dlp prints its ERROR line, before FFmpeg reaches EOF on stdout and the
+      // failure is mistaken for the end of the track.
+      if (stderrReportsError(stderr)) fail(youtubeErrorFromStderr(stderr).message)
+    })
 
     process.on('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') {
